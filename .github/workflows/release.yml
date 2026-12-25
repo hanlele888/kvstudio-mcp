@@ -104,9 +104,15 @@ jobs:
           $relId = $null
           try {
             $existing = Invoke-RestMethod -Uri "$apiBase/tags/$tag`?access_token=$token" -Method Get
-            $relId = $existing.id
-            Write-Host "Found existing Gitee release id=$relId for tag $tag"
+            if ($existing -and $existing.id) {
+              $relId = $existing.id
+              Write-Host "Found existing Gitee release id=$relId for tag $tag"
+            }
           } catch {
+            Write-Host "No existing Gitee release for tag $tag (HTTP error), will create."
+          }
+
+          if (-not $relId) {
             $bodyObj = @{
               access_token     = $token
               tag_name         = $tag
