@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "kvstudio-mcp": {
+      "command": "D:\\tools\\kvstudio-mcp\\KvStudioMcp.exe",
+      "args": []
+    }
+  }
+}

@@ -1,0 +1,137 @@
+name: Build, Release & Mirror to Gitee
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout (full history for mirroring)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+          dotnet-quality: "preview"
+
+      - name: Build Release
+        run: dotnet build src\KvStudioMcp\KvStudioMcp.csproj -c Release -o dist
+
+      - name: Run Offline Self-Test (IEC 61131-10 XML Gen + XSD Validation + Compiler Error Parser)
+        run: |
+          .\dist\KvStudioMcp.exe --cli selftest
+          .\dist\KvStudioMcp.exe --cli gen-demo out_demo.xml
+          .\dist\KvStudioMcp.exe --cli validate out_demo.xml
+
+      - name: Mirror Repository & Tags to Gitee
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GITEE_USERNAME: ${{ secrets.GITEE_USERNAME }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:GITEE_TOKEN)) {
+            Write-Host "::notice::GITEE_TOKEN secret is not set; skipping Gitee mirror."
+            exit 0
+          }
+          $user = if ([string]::IsNullOrWhiteSpace($env:GITEE_USERNAME)) { "hanlele888" } else { $env:GITEE_USERNAME.Trim() }
+          $token = $env:GITEE_TOKEN.Trim()
+          $giteeUrl = "https://${user}:${token}@gitee.com/${user}/kvstudio-mcp.git"
+          if ($env:GITHUB_REF -eq "refs/heads/main") {
+            git push --force $giteeUrl HEAD:refs/heads/main
+          } elseif ($env:GITHUB_REF -like "refs/tags/*") {
+            git push --force $giteeUrl origin/main:refs/heads/main
+          }
+          git push --force $giteeUrl --tags
+          Write-Host "Mirrored to Gitee ($user/kvstudio-mcp) successfully."
+
+      - name: Package Dual Release ZIPs (lite ~200KB + standalone)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+
+          # 1) Lite package (~200KB, fast download in China, requires .NET 10 Desktop Runtime)
+          dotnet publish src\KvStudioMcp\KvStudioMcp.csproj -c Release -r win-x64 --self-contained false -o release_lite
+          Copy-Item -Recurse examples release_lite\examples
+          Copy-Item README.md, LICENSE, IEC61131_10_Ed1_0.xsd release_lite\
+          Compress-Archive -Path release_lite\* -DestinationPath "kvstudio-mcp-$tag-win-x64-lite.zip" -Force
+
+          # 2) Standalone package (zero .NET Runtime required, ready for offline factory PCs)
+          dotnet publish src\KvStudioMcp\KvStudioMcp.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -o release_standalone
+          Copy-Item -Recurse examples release_standalone\examples
+          Copy-Item README.md, LICENSE, IEC61131_10_Ed1_0.xsd release_standalone\
+          Compress-Archive -Path release_standalone\* -DestinationPath "kvstudio-mcp-$tag-win-x64-standalone.zip" -Force
+
+          Get-Item "kvstudio-mcp-$tag-win-x64-*.zip" | Select-Object Name, @{N='SizeKB';E={[math]::Round($_.Length/1KB,1)}} | Format-Table -AutoSize
+
+      - name: Create GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            kvstudio-mcp-*-win-x64-lite.zip
+            kvstudio-mcp-*-win-x64-standalone.zip
+          generate_release_notes: true
+
+      - name: Sync Release & Attachments to Gitee (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GITEE_USERNAME: ${{ secrets.GITEE_USERNAME }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:GITEE_TOKEN)) {
+            Write-Host "::notice::GITEE_TOKEN secret is not set; skipping Gitee Release sync."
+            exit 0
+          }
+          $user = if ([string]::IsNullOrWhiteSpace($env:GITEE_USERNAME)) { "hanlele888" } else { $env:GITEE_USERNAME.Trim() }
+          $token = $env:GITEE_TOKEN.Trim()
+          $tag = $env:GITHUB_REF_NAME
+          $apiBase = "https://gitee.com/api/v5/repos/$user/kvstudio-mcp/releases"
+
+          $relId = $null
+          try {
+            $existing = Invoke-RestMethod -Uri "$apiBase/tags/$tag`?access_token=$token" -Method Get
+            $relId = $existing.id
+            Write-Host "Found existing Gitee release id=$relId for tag $tag"
+          } catch {
+            $bodyObj = @{
+              access_token     = $token
+              tag_name         = $tag
+              name             = "kvstudio-mcp $tag"
+              body             = "Auto-synced from GitHub Release $tag.`n- lite.zip (~200KB): requires .NET 10 Windows Desktop Runtime`n- standalone.zip: self-contained, zero runtime needed"
+              target_commitish = "main"
+            }
+            $created = Invoke-RestMethod -Uri $apiBase -Method Post -Body $bodyObj
+            $relId = $created.id
+            Write-Host "Created Gitee release id=$relId for tag $tag"
+          }
+
+          if ($relId) {
+            foreach ($zip in @("kvstudio-mcp-$tag-win-x64-lite.zip", "kvstudio-mcp-$tag-win-x64-standalone.zip")) {
+              if (Test-Path $zip) {
+                $szMB = [math]::Round((Get-Item $zip).Length / 1MB, 2)
+                Write-Host "Uploading $zip ($szMB MB) to Gitee Release $relId ..."
+                try {
+                  $out = curl.exe -sS -w "`nHTTP_CODE:%{http_code}" -X POST "$apiBase/$relId/attach_files" `
+                    -F "access_token=$token" `
+                    -F "file=@$zip"
+                  Write-Host $out
+                } catch {
+                  Write-Host "::warning::Failed to upload $zip to Gitee: $_"
+                }
+              }
+            }
+          }
